@@ -102,16 +102,14 @@ export async function loginUser(input: {
     [email],
   );
 
-  if (rows.length === 0 || !rows[0].password_hash) {
+  const record = rows[0];
+  const passwordHash = record?.password_hash;
+
+  if (!record || !passwordHash) {
     throw new ApiError(401, 'Invalid email or password.', 'INVALID_CREDENTIALS');
   }
 
-  const record = rows[0];
-
-  const valid = await bcrypt.compare(
-    input.password,
-    record.password_hash,
-  );
+  const valid = await bcrypt.compare(input.password, passwordHash);
 
   if (!valid) {
     throw new ApiError(401, 'Invalid email or password.', 'INVALID_CREDENTIALS');
