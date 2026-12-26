@@ -1,15 +1,5 @@
 
-/**
- * Read-only compatibility with the existing Neon database.
- *
- * Existing database:
- * - Does not have a matches table.
- * - Stores over_no starting at 0.
- * - Uses NB, WD and none for extra_type.
- * - Stores wicket and legal as integer values.
- *
- * This adapter does not modify the database.
- */
+
 
 async function loadLegacyBalls(matchId: string): Promise<BallRow[]> {
   const db = getDb();
