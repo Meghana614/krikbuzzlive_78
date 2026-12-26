@@ -1,18 +1,42 @@
+
 import bcrypt from 'bcryptjs';
 import { getDb } from '../db/pool.js';
-import type { PublicUser, UserRole, UserRow } from '../db/types.js';
+import type { PublicUser, UserRole } from '../db/types.js';
 import { ApiError } from '../middleware/error.js';
 import { signToken } from '../middleware/auth.js';
 import { sanitizeEmail, sanitizeText } from '../utils/sanitize.js';
 
-function toPublicUser(row: UserRow | Omit<UserRow, 'password_hash'>): PublicUser {
+interface DatabaseUser {
+  id: number | string;
+  name: string;
+  email: string;
+  password_hash?: string;
+  role: UserRole;
+  created_at: string | Date;
+}
+
+function toPublicUser(row: DatabaseUser): PublicUser {
+  const createdAt = new Date(row.created_at);
+
+  if (Number.isNaN(createdAt.getTime())) {
+    throw new ApiError(500, 'Invalid user creation date.', 'DATABASE_ERROR');
+  }
+
   return {
-    id: row.id,
+    id: String(row.id),
     name: row.name,
     email: row.email,
     role: row.role,
-    created_at: new Date(row.created_at).toISOString(),
+    created_at: createdAt.toISOString(),
   };
+}
+
+function validateUserId(id: string): string {
+  if (!/^[1-9]\d*$/.test(id)) {
+    throw new ApiError(400, 'Invalid user ID.', 'INVALID_USER_ID');
+  }
+
+  return id;
 }
 
 export async function signupUser(input: {
@@ -28,16 +52,24 @@ export async function signupUser(input: {
     throw new ApiError(400, 'Name must be at least 2 characters.', 'VALIDATION_ERROR');
   }
 
-  const existing = await db.query<{ id: string }>('SELECT id FROM users WHERE LOWER(email) = $1', [email]);
+  const existing = await db.query<{ id: number | string }>(
+    'SELECT id FROM users WHERE LOWER(email) = $1',
+    [email],
+  );
+
   if (existing.rows.length > 0) {
     throw new ApiError(409, 'An account with this email already exists.', 'EMAIL_EXISTS');
   }
 
-  // Always assign 'fan' role on public signup — admins are provisioned server-side only.
+  // Public signup always creates a fan account.
   const role: UserRole = 'fan';
-  const passwordHash = await bcrypt.hash(input.password, process.env.NODE_ENV === 'test' ? 6 : 12);
 
-  const { rows } = await db.query<UserRow>(
+  const passwordHash = await bcrypt.hash(
+    input.password,
+    process.env.NODE_ENV === 'test' ? 6 : 12,
+  );
+
+  const { rows } = await db.query<DatabaseUser>(
     `INSERT INTO users (name, email, password_hash, role)
      VALUES ($1, $2, $3, $4)
      RETURNING id, name, email, role, created_at`,
@@ -45,7 +77,13 @@ export async function signupUser(input: {
   );
 
   const user = toPublicUser(rows[0]);
-  const token = signToken({ id: user.id, name: user.name, email: user.email, role: user.role });
+
+  const token = signToken({
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    role: user.role,
+  });
 
   return { user, token };
 }
@@ -57,48 +95,76 @@ export async function loginUser(input: {
   const db = getDb();
   const email = sanitizeEmail(input.email);
 
-  const { rows } = await db.query<UserRow>(
-    'SELECT id, name, email, password_hash, role, created_at FROM users WHERE LOWER(email) = $1',
+  const { rows } = await db.query<DatabaseUser>(
+    `SELECT id, name, email, password_hash, role, created_at
+     FROM users
+     WHERE LOWER(email) = $1`,
     [email],
   );
 
-  if (rows.length === 0) {
+  if (rows.length === 0 || !rows[0].password_hash) {
     throw new ApiError(401, 'Invalid email or password.', 'INVALID_CREDENTIALS');
   }
 
   const record = rows[0];
-  const valid = await bcrypt.compare(input.password, record.password_hash);
+
+  const valid = await bcrypt.compare(
+    input.password,
+    record.password_hash,
+  );
+
   if (!valid) {
     throw new ApiError(401, 'Invalid email or password.', 'INVALID_CREDENTIALS');
   }
 
   const user = toPublicUser(record);
-  const token = signToken({ id: user.id, name: user.name, email: user.email, role: user.role });
+
+  const token = signToken({
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    role: user.role,
+  });
 
   return { user, token };
 }
 
 export async function getUserById(id: string): Promise<PublicUser | null> {
   const db = getDb();
-  const { rows } = await db.query<UserRow>(
-    'SELECT id, name, email, role, created_at FROM users WHERE id = $1',
-    [id],
+  const validId = validateUserId(id);
+
+  const { rows } = await db.query<DatabaseUser>(
+    `SELECT id, name, email, role, created_at
+     FROM users
+     WHERE id = $1::integer`,
+    [validId],
   );
-  if (rows.length === 0) return null;
+
+  if (rows.length === 0) {
+    return null;
+  }
+
   return toPublicUser(rows[0]);
 }
 
-export async function listUsersForAdmin(): Promise<Array<PublicUser & { predictions_count: number; total_points: number; chat_count: number }>> {
+export async function listUsersForAdmin(): Promise<
+  Array<PublicUser & {
+    predictions_count: number;
+    total_points: number;
+    chat_count: number;
+  }>
+> {
   const db = getDb();
+
   const { rows } = await db.query<{
-    id: string;
+    id: number | string;
     name: string;
     email: string;
     role: UserRole;
     created_at: string | Date;
-    predictions_count: string;
-    total_points: string;
-    chat_count: string;
+    predictions_count: string | number;
+    total_points: string | number;
+    chat_count: string | number;
   }>(
     `SELECT
        u.id,
@@ -111,7 +177,10 @@ export async function listUsersForAdmin(): Promise<Array<PublicUser & { predicti
        COALESCE(c.cnt, 0) AS chat_count
      FROM users u
      LEFT JOIN (
-       SELECT user_id, COUNT(*)::int AS cnt, COALESCE(SUM(points), 0)::int AS pts
+       SELECT
+         user_id,
+         COUNT(*)::int AS cnt,
+         COALESCE(SUM(points), 0)::int AS pts
        FROM predictions
        GROUP BY user_id
      ) p ON p.user_id = u.id
@@ -123,14 +192,14 @@ export async function listUsersForAdmin(): Promise<Array<PublicUser & { predicti
      ORDER BY u.created_at DESC`,
   );
 
-  return rows.map((r) => ({
-    id: r.id,
-    name: r.name,
-    email: r.email,
-    role: r.role,
-    created_at: new Date(r.created_at).toISOString(),
-    predictions_count: Number(r.predictions_count),
-    total_points: Number(r.total_points),
-    chat_count: Number(r.chat_count),
+  return rows.map((row) => ({
+    id: String(row.id),
+    name: row.name,
+    email: row.email,
+    role: row.role,
+    created_at: new Date(row.created_at).toISOString(),
+    predictions_count: Number(row.predictions_count),
+    total_points: Number(row.total_points),
+    chat_count: Number(row.chat_count),
   }));
 }
